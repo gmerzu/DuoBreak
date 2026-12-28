@@ -3,7 +3,9 @@
 # Version: 2.0.0
 # For security updates, visit github.com/JesseNaser/DuoBreak
 
+import argparse
 import base64
+import contextlib
 import datetime
 import email.utils
 import getpass
@@ -11,6 +13,8 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -49,6 +53,8 @@ class DuoAuthenticator:
         self.encryption_key = None
         self.vault_digest = None
         self.lock_file = None
+        # Set by the CLI: tried once instead of prompting, then dropped.
+        self.preset_password = None
 
     @staticmethod
     def ask(prompt):
@@ -271,8 +277,14 @@ class DuoAuthenticator:
                 return False
             self.vault_digest = SHA256.new(blob).digest()
 
-            for attempt in range(3):
-                password = self.password("Vault password (leave empty to cancel): ")
+            attempts = 1 if self.preset_password is not None else 3
+            for attempt in range(attempts):
+                if self.preset_password is not None:
+                    password, self.preset_password = self.preset_password, None
+                else:
+                    password = self.password(
+                        "Vault password (leave empty to cancel): "
+                    )
                 if password is None:
                     return False
                 try:
@@ -310,7 +322,8 @@ class DuoAuthenticator:
                 loaded = True
                 return True
 
-            print("Too many failed password attempts.")
+            if attempts > 1:
+                print("Too many failed password attempts.")
             return False
         finally:
             if not loaded:
@@ -602,8 +615,8 @@ class DuoAuthenticator:
             raise ValueError("Invalid Duo response")
         return result
 
-    @classmethod
-    def prompt_step_up_code(cls, step_up_code_info):
+    @staticmethod
+    def step_up_digits(step_up_code_info):
         digits = (
             step_up_code_info.get("num_digits")
             if isinstance(step_up_code_info, dict)
@@ -615,6 +628,11 @@ class DuoAuthenticator:
             or not 3 <= digits <= 7
         ):
             raise ValueError("invalid Verified Duo Push metadata")
+        return digits
+
+    @classmethod
+    def prompt_step_up_code(cls, step_up_code_info):
+        digits = cls.step_up_digits(step_up_code_info)
         while True:
             code = cls.ask(
                 f"Enter the {digits}-digit verification code (blank to stop): "
@@ -625,8 +643,9 @@ class DuoAuthenticator:
                 return code
             print(f"Enter exactly {digits} ASCII digits.")
 
-    def push_loop(self, key_name):
-        key = self.config["keys"][key_name]
+    @staticmethod
+    def push_key_error(key):
+        """Return a message if the key cannot be used for push, else None."""
         response = key.get("response") if isinstance(key, dict) else None
         valid_host = (
             isinstance(key, dict)
@@ -642,12 +661,18 @@ class DuoAuthenticator:
             or not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", response["akey"])
             or not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", response["pkey"])
         ):
-            print("This key has invalid Duo Mobile Push data.")
-            return
+            return "This key has invalid Duo Mobile Push data."
         try:
             RSA.import_key(key["privkey"].encode("ascii"))
         except (ValueError, TypeError, IndexError, UnicodeError):
-            print("This key has an invalid Duo Mobile Push signing key.")
+            return "This key has an invalid Duo Mobile Push signing key."
+        return None
+
+    def push_loop(self, key_name):
+        key = self.config["keys"][key_name]
+        error = self.push_key_error(key)
+        if error:
+            print(error)
             return
         handled = set()
         print("\nChecking continuously. Press Ctrl+C to return to the key menu.")
@@ -790,6 +815,120 @@ class DuoAuthenticator:
         except (KeyboardInterrupt, EOFError):
             print("\nStopped checking for Duo Mobile Push / Verified Duo Push.")
 
+    def approve_push(self, key_name, timeout, step_up_code=None):
+        """Non-interactive: approve the first pending push seen within timeout seconds.
+
+        Returns True only when Duo confirms the approval.
+        A Verified Duo Push uses step_up_code, or prompts if stdin is a terminal.
+        """
+        key = self.config["keys"][key_name]
+        error = self.push_key_error(key)
+        if error:
+            print(error)
+            return False
+        common = {
+            "akey": key["response"]["akey"],
+            "fips_status": "1",
+            "hsm_status": "true",
+            "pkpush": "rsa-sha512",
+        }
+        deadline = time.monotonic() + timeout
+        print(f"Waiting up to {timeout}s for a Duo push for '{key_name}'.")
+        while True:
+            try:
+                result = self.duo_request(
+                    key, "GET", "/push/v2/device/transactions", common
+                )
+                response = result.get("response")
+                transactions = (
+                    response.get("transactions") if isinstance(response, dict) else None
+                )
+                if not isinstance(transactions, list):
+                    raise ValueError("Invalid transaction list")
+                for transaction in transactions:
+                    if (
+                        not isinstance(transaction, dict)
+                        or not isinstance(transaction.get("urgid"), str)
+                        or not re.fullmatch(
+                            r"[A-Za-z0-9_-]{1,128}", transaction["urgid"]
+                        )
+                    ):
+                        continue
+                    expiration = transaction.get("expiration")
+                    if (
+                        isinstance(expiration, (int, float))
+                        and not isinstance(expiration, bool)
+                        and time.time() >= expiration
+                    ):
+                        continue
+
+                    info = transaction.get("step_up_code_info")
+                    push_name = (
+                        "Verified Duo Push" if info is not None else "Duo Mobile Push"
+                    )
+                    summary = (
+                        transaction.get("summary") or transaction.get("type") or "Sign-in"
+                    )
+                    print(f"{push_name}: {summary}")
+                    code = None
+                    if info is not None:
+                        try:
+                            digits = self.step_up_digits(info)
+                        except ValueError as error:
+                            print(f"Cannot process {push_name}: {error}.")
+                            return False
+                        if step_up_code is not None:
+                            if not (
+                                len(step_up_code) == digits
+                                and step_up_code.isascii()
+                                and step_up_code.isdecimal()
+                            ):
+                                print(f"The verification code must be {digits} digits.")
+                                return False
+                            code = step_up_code
+                        elif sys.stdin.isatty():
+                            code = self.prompt_step_up_code(info)
+                            if code is None:
+                                return False
+                        else:
+                            print(
+                                "Verified Duo Push needs a code: set "
+                                "DUOBREAK_STEP_UP_CODE or use --code."
+                            )
+                            return False
+                    reply_data = dict(common, answer="approve")
+                    if code is not None:
+                        reply_data.update(
+                            step_up_code=code, step_up_code_autofilled="false"
+                        )
+                    reply = self.duo_request(
+                        key,
+                        "POST",
+                        "/push/v2/device/transactions/" + transaction["urgid"],
+                        reply_data,
+                    )
+                    if reply.get("stat") == "OK":
+                        print(f"{push_name} approved.")
+                        return True
+                    if info is not None and str(reply.get("code")) == "40032":
+                        print("Incorrect verification code.")
+                        return False
+                    message = reply.get("message")
+                    print(f"{push_name} rejected" + (f": {message}" if message else "."))
+                    return False
+            except (
+                requests.RequestException,
+                ValueError,
+                KeyError,
+                TypeError,
+                UnicodeError,
+            ):
+                print("Duo Mobile Push check failed; retrying.")
+            if time.monotonic() + POLL_SECONDS > deadline:
+                print(f"No pending Duo push within {timeout}s.")
+                return False
+            time.sleep(POLL_SECONDS)
+
     def generate_passcode(self, key_name):
         key = self.config["keys"][key_name]
         if not isinstance(key, dict):
@@ -841,6 +980,7 @@ class DuoAuthenticator:
             print("Passcode was not generated because the vault could not be saved.")
             return
         print(f"Duo Mobile Passcode: {code}")
+        return code
 
     def passcode_history(self, key_name):
         key = self.config["keys"][key_name]
@@ -965,8 +1105,183 @@ class DuoAuthenticator:
         self.config.clear()
 
 
-if __name__ == "__main__":
-    app = DuoAuthenticator()
+CLI_ACTIONS = ("passcode", "push", "list", "history")
+CLI_EPILOG = """\
+environment (command-line options take precedence):
+  DUOBREAK_ACTION         action to run; if neither it nor ACTION is given, the menu UI starts
+  DUOBREAK_VAULT          path to the .duo vault (default: the only *.duo in the current directory)
+  DUOBREAK_KEY            key nickname (default: the only key in the vault)
+  DUOBREAK_TIMEOUT        seconds 'push' waits for a pending push (default: 60)
+  DUOBREAK_STEP_UP_CODE   code for a Verified Duo Push
+  DUOBREAK_PASSWORD       vault password (removed from the environment once read)
+  DUOBREAK_PASSWORD_FILE  file whose first line is the vault password
+  DUOBREAK_PASSWORD_CMD   shell command whose first output line is the vault password
+The password sources are tried in the order above; with none set, the password is prompted for.
+
+actions:
+  passcode  print the next Duo Mobile Passcode (only the code goes to stdout)
+  push      approve the first pending Duo push, then exit (0 = approved)
+  list      print the key nicknames in the vault
+  history   print the saved passcode history of the key
+"""
+
+
+class CliError(Exception):
+    pass
+
+
+def positive_int(value):
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return number
+
+
+def parse_args(argv=None):
+    env = os.environ.get
+    parser = argparse.ArgumentParser(
+        description="Duo Mobile vault: menu UI, or one-shot commands for scripts.",
+        epilog=CLI_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "action", nargs="?", choices=CLI_ACTIONS, default=env("DUOBREAK_ACTION") or None
+    )
+    parser.add_argument("-v", "--vault", default=env("DUOBREAK_VAULT") or None)
+    parser.add_argument("-k", "--key", default=env("DUOBREAK_KEY") or None)
+    parser.add_argument(
+        "-t",
+        "--timeout",
+        type=positive_int,
+        default=env("DUOBREAK_TIMEOUT") or "60",
+    )
+    parser.add_argument(
+        "-c", "--code", default=env("DUOBREAK_STEP_UP_CODE") or None,
+        help="verification code for a Verified Duo Push",
+    )
+    return parser.parse_args(argv)
+
+
+def first_line(text):
+    lines = text.splitlines()
+    return lines[0] if lines and lines[0] else None
+
+
+def cli_password():
+    # Pop it first so the password never reaches a DUOBREAK_PASSWORD_CMD child process.
+    password = os.environ.pop("DUOBREAK_PASSWORD", None)
+    if password:
+        return password
+    path = os.environ.get("DUOBREAK_PASSWORD_FILE")
+    if path:
+        try:
+            password = first_line(Path(path).expanduser().read_text(encoding="utf-8"))
+        except (OSError, UnicodeError) as error:
+            raise CliError(f"Could not read DUOBREAK_PASSWORD_FILE: {error}") from None
+        if not password:
+            raise CliError("DUOBREAK_PASSWORD_FILE is empty.")
+        return password
+    command = os.environ.get("DUOBREAK_PASSWORD_CMD")
+    if command:
+        try:
+            result = subprocess.run(
+                command, shell=True, stdout=subprocess.PIPE, text=True, check=True
+            )
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise CliError(f"DUOBREAK_PASSWORD_CMD failed: {error}") from None
+        password = first_line(result.stdout)
+        if not password:
+            raise CliError("DUOBREAK_PASSWORD_CMD printed no password.")
+        return password
+    password = DuoAuthenticator.password("Vault password: ")
+    if not password:
+        raise CliError("No vault password given.")
+    return password
+
+
+def cli_vault(vault):
+    if vault:
+        path = Path(vault).expanduser()
+        if not path.is_file():
+            raise CliError(f"Vault not found: {path}")
+        return path
+    vaults = [path for path in Path.cwd().glob("*.duo") if path.is_file()]
+    if len(vaults) != 1:
+        raise CliError(
+            f"Found {len(vaults)} *.duo vaults in {Path.cwd()}; set DUOBREAK_VAULT or --vault."
+        )
+    return vaults[0]
+
+
+def cli_key(app, name):
+    names = list(app.config["keys"])
+    if name:
+        if name not in app.config["keys"]:
+            raise CliError(f"No key named '{name}'. Keys: {', '.join(names) or '(none)'}")
+        return name
+    if len(names) != 1:
+        raise CliError(
+            f"The vault has {len(names)} keys; set DUOBREAK_KEY or --key"
+            + (f" ({', '.join(names)})." if names else ".")
+        )
+    return names[0]
+
+
+def run_cli(args):
+    """Run one action; stdout carries only the result, all messages go to stderr."""
+    out = sys.stdout
+    app = DuoAuthenticator(config_file=cli_vault(args.vault))
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            app.preset_password = cli_password()
+            if not app.load_config():
+                raise CliError("Could not unlock the vault.")
+            if args.action == "list":
+                for name, key in app.config["keys"].items():
+                    response = key.get("response") if isinstance(key, dict) else None
+                    organization = (
+                        response.get("customer_name")
+                        if isinstance(response, dict)
+                        else None
+                    )
+                    print(name + (f"\t{organization}" if organization else ""), file=out)
+                return 0
+            name = cli_key(app, args.key)
+            if args.action == "passcode":
+                code = app.generate_passcode(name)
+                if code is None:
+                    return 1
+                print(code, file=out)
+                return 0
+            if args.action == "push":
+                return 0 if app.approve_push(name, args.timeout, args.code) else 1
+            if args.action == "history":
+                history = app.config["keys"][name].get("hotp_log", [])
+                for entry in history if isinstance(history, list) else []:
+                    print(entry, file=out)
+                return 0
+        return 2
+    finally:
+        app.preset_password = None
+        app.close()
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.action:
+        try:
+            return run_cli(args)
+        except CliError as error:
+            print(f"duobreak: {error}", file=sys.stderr)
+            return 1
+        except (KeyboardInterrupt, EOFError):
+            print("\nduobreak: interrupted", file=sys.stderr)
+            return 130
+
+    app = DuoAuthenticator(config_file=args.vault)
     try:
         if (app.config_file or app.select_vault()) and app.load_config():
             app.main_menu()
@@ -974,3 +1289,8 @@ if __name__ == "__main__":
         print("\nExited safely.")
     finally:
         app.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

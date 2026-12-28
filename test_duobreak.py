@@ -12,6 +12,7 @@ from Crypto.Protocol.KDF import PBKDF2
 from Crypto.Util.Padding import pad
 import requests
 
+import duobreak
 from duobreak import DB_V1, DB_V2, DuoAuthenticator
 
 
@@ -849,6 +850,171 @@ class DuoMenuTests(unittest.TestCase):
         self.assertIn("Generate Duo Mobile Passcode", menu)
         self.assertNotIn("Cisco Duo", self.authenticator.config["keys"])
         self.authenticator.save_config.assert_called_once()
+
+
+class DuoApprovePushTests(unittest.TestCase):
+    def setUp(self):
+        self.key = {
+            "host": "api-deadbeef.duosecurity.com",
+            "privkey": "PRIVATE KEY",
+            "response": {"akey": "test-akey", "pkey": "test-pkey"},
+        }
+        self.authenticator = DuoAuthenticator()
+        self.authenticator.config = {"keys": {"Cisco Duo": self.key}}
+        self.authenticator.duo_request = MagicMock()
+        patcher = patch("duobreak.RSA.import_key", return_value=MagicMock())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def transactions(*items):
+        return {"response": {"transactions": list(items)}}
+
+    def approve(self, code=None, timeout=60):
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            result = self.authenticator.approve_push("Cisco Duo", timeout, code)
+        return result, output.getvalue()
+
+    @patch("duobreak.time.sleep")
+    def test_first_normal_push_is_approved_without_prompting(self, _sleep):
+        self.authenticator.duo_request.side_effect = [
+            self.transactions(),
+            self.transactions({"urgid": "push-1", "summary": "VPN"}),
+            {"stat": "OK"},
+        ]
+        with patch("builtins.input") as user_input:
+            result, output = self.approve()
+        self.assertTrue(result)
+        user_input.assert_not_called()
+        post = self.authenticator.duo_request.call_args_list[-1]
+        self.assertEqual(
+            post.args[1:3], ("POST", "/push/v2/device/transactions/push-1")
+        )
+        self.assertEqual(post.args[3]["answer"], "approve")
+        self.assertNotIn("step_up_code", post.args[3])
+        self.assertIn("approved", output)
+
+    def test_verified_push_uses_the_given_code(self):
+        self.authenticator.duo_request.side_effect = [
+            self.transactions(
+                {"urgid": "push-1", "step_up_code_info": {"num_digits": 3}}
+            ),
+            {"stat": "OK"},
+        ]
+        result, _output = self.approve(code="042")
+        self.assertTrue(result)
+        sent = self.authenticator.duo_request.call_args_list[-1].args[3]
+        self.assertEqual(sent["step_up_code"], "042")
+
+    def test_verified_push_without_code_fails_when_not_interactive(self):
+        self.authenticator.duo_request.side_effect = [
+            self.transactions(
+                {"urgid": "push-1", "step_up_code_info": {"num_digits": 3}}
+            ),
+        ]
+        with patch("duobreak.sys.stdin") as stdin:
+            stdin.isatty.return_value = False
+            result, output = self.approve()
+        self.assertFalse(result)
+        self.assertEqual(self.authenticator.duo_request.call_count, 1)
+        self.assertIn("DUOBREAK_STEP_UP_CODE", output)
+
+    def test_wrong_length_code_is_rejected_before_replying(self):
+        self.authenticator.duo_request.side_effect = [
+            self.transactions(
+                {"urgid": "push-1", "step_up_code_info": {"num_digits": 4}}
+            ),
+        ]
+        result, _output = self.approve(code="123")
+        self.assertFalse(result)
+        self.assertEqual(self.authenticator.duo_request.call_count, 1)
+
+    @patch("duobreak.time.sleep")
+    def test_expired_push_is_ignored_and_timeout_returns_false(self, _sleep):
+        self.authenticator.duo_request.return_value = self.transactions(
+            {"urgid": "old", "expiration": 1}
+        )
+        with patch("duobreak.time.monotonic", side_effect=[0, 0, 5, 10]):
+            result, output = self.approve(timeout=12)
+        self.assertFalse(result)
+        for call in self.authenticator.duo_request.call_args_list:
+            self.assertEqual(call.args[1], "GET")
+        self.assertIn("No pending Duo push", output)
+
+    def test_rejection_returns_false(self):
+        self.authenticator.duo_request.side_effect = [
+            self.transactions({"urgid": "push-1"}),
+            {"stat": "FAIL", "message": "denied"},
+        ]
+        result, output = self.approve()
+        self.assertFalse(result)
+        self.assertIn("rejected: denied", output)
+
+
+class DuoCliTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.vault = Path(temp.name) / "test.duo"
+        authenticator = DuoAuthenticator(self.vault)
+        authenticator.config = sample_config()
+        authenticator.config["keys"]["Second"] = {"response": {"hotp_secret": "x"}}
+        authenticator.save_config(key=bytearray(b"k" * 64), salt=b"s" * 16)
+        authenticator.close()
+        kdf = patch.object(
+            DuoAuthenticator,
+            "derive_v2_key",
+            side_effect=lambda password, salt: bytearray(
+                (b"k" if password == PASSWORD else b"x") * 64
+            ),
+        )
+        kdf.start()
+        self.addCleanup(kdf.stop)
+
+    def run_cli(self, *argv, env=None):
+        environment = {
+            "DUOBREAK_VAULT": str(self.vault),
+            "DUOBREAK_PASSWORD": PASSWORD,
+        }
+        environment.update(env or {})
+        with patch.dict("os.environ", environment, clear=True):
+            with patch("sys.stdout", new_callable=io.StringIO) as out:
+                with patch("sys.stderr", new_callable=io.StringIO) as err:
+                    status = duobreak.main(list(argv))
+        return status, out.getvalue(), err.getvalue()
+
+    def test_passcode_prints_only_the_code_and_advances_the_counter(self):
+        first = self.run_cli("passcode", "--key", "Cisco Duo")
+        second = self.run_cli(
+            env={"DUOBREAK_ACTION": "passcode", "DUOBREAK_KEY": "Cisco Duo"}
+        )
+        self.assertEqual(first[0], 0)
+        self.assertEqual(second[0], 0)
+        self.assertRegex(first[1], r"^\d{6}\n$")
+        self.assertRegex(second[1], r"^\d{6}\n$")
+        self.assertNotEqual(first[1], second[1])
+        self.assertIn("Duo Mobile Passcode:", first[2])
+
+    def test_ambiguous_key_and_wrong_password_fail_cleanly(self):
+        status, out, err = self.run_cli("passcode")
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("2 keys", err)
+        status, out, err = self.run_cli(
+            "list", env={"DUOBREAK_PASSWORD": "wrong password"}
+        )
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("Could not unlock", err)
+
+    def test_password_command_is_used_and_list_prints_names(self):
+        status, out, _err = self.run_cli(
+            "list",
+            env={
+                "DUOBREAK_PASSWORD": "",
+                "DUOBREAK_PASSWORD_CMD": f"echo '{PASSWORD}'",
+            },
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(out, "Cisco Duo\tTest Organization\nSecond\n")
 
 
 if __name__ == "__main__":
